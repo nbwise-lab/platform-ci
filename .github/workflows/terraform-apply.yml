@@ -1,0 +1,155 @@
+name: Terraform apply
+
+# Reusable workflow: applies the plan saved by terraform-plan.yml earlier in the same run.
+# AWS trusts this file only at a release tag, so callers pin it: @vX.Y.Z.
+# The caller's job must grant `contents: read` and `id-token: write`, and should run
+# only when the plan job reports changes.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Terraform root to apply, the same one that was planned.
+        type: string
+        required: true
+      aws-role-arn:
+        description: Apply role to assume through GitHub OIDC.
+        type: string
+        required: true
+      aws-region:
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub environment that holds the approval (required reviewers).
+        type: string
+        required: true
+      tf-vars:
+        description: Non-secret Terraform variables, one name=value per line.
+        type: string
+        default: ""
+    secrets:
+      TF_VARS:
+        description: Secret Terraform variables, one name=value per line. Values are masked in logs.
+        required: false
+      PLAN_PASSPHRASE:
+        description: Decrypts the saved plan.
+        required: true
+
+permissions: {}
+
+jobs:
+  apply:
+    name: apply ${{ inputs.working-directory }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    concurrency: # one apply per root at a time; a waiting one is never cancelled
+      group: terraform-apply-${{ github.repository }}-${{ inputs.working-directory }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ROOT: ${{ inputs.working-directory }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the Terraform version
+        id: tf-version
+        working-directory: .
+        run: |
+          version=$(tr -d '[:space:]' < .terraform-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::.terraform-version must hold an exact version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ steps.tf-version.outputs.version }}
+          terraform_wrapper: false # keep Terraform's own exit codes
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+          role-session-name: gha-apply-${{ github.run_id }}
+
+      - name: Export Terraform variables
+        env:
+          PUBLIC_VARS: ${{ inputs.tf-vars }}
+          SECRET_VARS: ${{ secrets.TF_VARS }}
+        run: |
+          # $1: lines of name=value. $2: "mask" hides the values in logs.
+          export_vars() {
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              name=${line%%=*}
+              value=${line#*=}
+              if [[ "$line" != *=* || ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+                echo "::error::Each Terraform variable line must be name=value"
+                exit 1
+              fi
+              if [ "$2" = mask ] && [ -n "$value" ]; then echo "::add-mask::$value"; fi
+              echo "TF_VAR_${name}=${value}" >> "$GITHUB_ENV"
+            done <<< "$1"
+          }
+          export_vars "$PUBLIC_VARS" show
+          export_vars "$SECRET_VARS" mask
+
+      - name: terraform init
+        run: terraform init -lockfile=readonly
+
+      - name: Name the plan artifact
+        id: artifact
+        run: echo "name=tfplan-${ROOT//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Download the encrypted plan
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.artifact.outputs.name }}
+          path: ${{ inputs.working-directory }}
+
+      - name: Decrypt the plan
+        env:
+          PLAN_PASSPHRASE: ${{ secrets.PLAN_PASSPHRASE }}
+        run: |
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+              --decrypt --output tfplan tfplan.gpg 3<<< "$PLAN_PASSPHRASE"
+          rm tfplan.gpg
+
+      # Real resources must still match the state the plan was made from. A change made by
+      # hand since then stops the apply here, instead of being silently overwritten.
+      - name: Drift check
+        run: |
+          set +e
+          terraform plan -refresh-only -lock-timeout=5m -detailed-exitcode
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then
+            echo "::error::Something changed outside Terraform since the plan (see above). Not applying."
+          fi
+          exit "$code"
+
+      - name: terraform apply
+        run: terraform apply -lock-timeout=5m tfplan
+
+      - name: Post-apply check
+        run: |
+          set +e
+          terraform plan -lock-timeout=5m -detailed-exitcode
+          code=$?
+          set -e
+          if [ "$code" -eq 2 ]; then
+            echo "::error::The plan after the apply is not empty (see above)."
+          fi
+          exit "$code"

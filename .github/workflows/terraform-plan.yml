@@ -1,0 +1,177 @@
+name: Terraform plan
+
+# Reusable workflow: plans one Terraform root of the calling repository.
+# AWS trusts this file only at a release tag, so callers pin it: @vX.Y.Z.
+# The caller's job must grant `contents: read` and `id-token: write`.
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Terraform root to plan, relative to the caller's repository root.
+        type: string
+        required: true
+      aws-role-arn:
+        description: Read-only role to assume through GitHub OIDC.
+        type: string
+        required: true
+      aws-region:
+        type: string
+        default: us-east-1
+      environment:
+        description: GitHub environment for the job. Empty on pull requests; set for the post-merge plan.
+        type: string
+        default: ""
+      refresh:
+        description: Refresh state before planning. Off for roots whose read-only credentials can't see every attribute.
+        type: boolean
+        default: true
+      save-plan:
+        description: Encrypt the plan and upload it for terraform-apply.yml in the same run.
+        type: boolean
+        default: false
+      tf-vars:
+        description: Non-secret Terraform variables, one name=value per line.
+        type: string
+        default: ""
+    secrets:
+      TF_VARS:
+        description: Secret Terraform variables, one name=value per line. Values are masked in logs.
+        required: false
+      PLAN_PASSPHRASE:
+        description: Encrypts the saved plan. Required when save-plan is true.
+        required: false
+    outputs:
+      has-changes:
+        description: '"true" when the plan has changes.'
+        value: ${{ jobs.plan.outputs.has-changes }}
+
+permissions: {}
+
+jobs:
+  plan:
+    name: plan ${{ inputs.working-directory }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }} # empty string = no environment
+    permissions:
+      contents: read
+      id-token: write # OIDC token for AWS
+    env:
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      ROOT: ${{ inputs.working-directory }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    outputs:
+      has-changes: ${{ steps.plan.outputs.has-changes }}
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read the Terraform version
+        id: tf-version
+        working-directory: .
+        run: |
+          version=$(tr -d '[:space:]' < .terraform-version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::.terraform-version must hold an exact version"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ steps.tf-version.outputs.version }}
+          terraform_wrapper: false # keep Terraform's own exit codes
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ inputs.aws-role-arn }}
+          aws-region: ${{ inputs.aws-region }}
+          role-session-name: gha-plan-${{ github.run_id }}
+
+      - name: Export Terraform variables
+        env:
+          PUBLIC_VARS: ${{ inputs.tf-vars }}
+          SECRET_VARS: ${{ secrets.TF_VARS }}
+        run: |
+          # $1: lines of name=value. $2: "mask" hides the values in logs.
+          export_vars() {
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              name=${line%%=*}
+              value=${line#*=}
+              if [[ "$line" != *=* || ! "$name" =~ ^[A-Za-z_][A-Za-z0-9_-]*$ ]]; then
+                echo "::error::Each Terraform variable line must be name=value"
+                exit 1
+              fi
+              if [ "$2" = mask ] && [ -n "$value" ]; then echo "::add-mask::$value"; fi
+              echo "TF_VAR_${name}=${value}" >> "$GITHUB_ENV"
+            done <<< "$1"
+          }
+          export_vars "$PUBLIC_VARS" show
+          export_vars "$SECRET_VARS" mask
+
+      - name: terraform fmt
+        run: terraform fmt -check -diff
+
+      - name: terraform init
+        run: terraform init -lockfile=readonly
+
+      - name: terraform validate
+        run: terraform validate -no-color
+
+      - name: terraform plan
+        id: plan
+        env:
+          REFRESH: ${{ inputs.refresh }}
+        run: |
+          set +e
+          terraform plan -lock-timeout=5m -refresh="$REFRESH" -detailed-exitcode -out=tfplan
+          code=$?
+          set -e
+          case $code in
+            0) echo "has-changes=false" >> "$GITHUB_OUTPUT" ;;
+            2) echo "has-changes=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit "$code" ;;
+          esac
+
+      - name: Plan summary
+        run: |
+          {
+            echo "### Terraform plan: \`$ROOT\`"
+            echo
+            echo "<details><summary>Show plan</summary>"
+            echo
+            echo '```'
+            terraform show -no-color tfplan
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The plan file holds variable values and state in clear text, and artifacts of a
+      # public repository can be downloaded by anyone: upload it encrypted only.
+      - name: Encrypt the plan
+        id: encrypt
+        if: inputs.save-plan && steps.plan.outputs.has-changes == 'true'
+        env:
+          PLAN_PASSPHRASE: ${{ secrets.PLAN_PASSPHRASE }}
+        run: |
+          [ -n "$PLAN_PASSPHRASE" ] || { echo "::error::PLAN_PASSPHRASE is required when save-plan is true"; exit 1; }
+          gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+              --symmetric --cipher-algo AES256 --output tfplan.gpg tfplan 3<<< "$PLAN_PASSPHRASE"
+          rm tfplan
+          echo "artifact=tfplan-${ROOT//\//-}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the encrypted plan
+        if: steps.encrypt.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.encrypt.outputs.artifact }}
+          path: ${{ inputs.working-directory }}/tfplan.gpg
+          if-no-files-found: error
+          retention-days: 7
