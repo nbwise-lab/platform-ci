@@ -127,18 +127,31 @@ jobs:
               --decrypt --output tfplan tfplan.gpg 3<<< "$PLAN_PASSPHRASE"
           rm tfplan.gpg
 
-      # Real resources must still match the state the plan was made from. A change made by
-      # hand since then stops the apply here, instead of being silently overwritten.
-      - name: Drift check
+      # A fresh plan from the real resources must propose exactly the approved changes. A change
+      # made by hand since the saved plan shows up as a difference and stops the apply here.
+      # (A refresh-only check is too strict: it also stops on harmless updates to the state.)
+      - name: Compare with a fresh plan
         run: |
           set +e
-          terraform plan -refresh-only -lock-timeout=5m -detailed-exitcode
+          terraform plan -lock-timeout=5m -detailed-exitcode -out=fresh.tfplan > /dev/null
           code=$?
           set -e
-          if [ "$code" -eq 2 ]; then
-            echo "::error::Something changed outside Terraform since the plan (see above). Not applying."
+          if [ "$code" -eq 1 ]; then echo "::error::The fresh plan failed (see above)."; exit 1; fi
+
+          # Planned actions only. The JSON holds secret values, so only its hash is compared.
+          changes() {
+            terraform show -json "$1" | jq -S '[.resource_changes[]?
+              | select(.change.actions != ["no-op"])
+              | {address, actions: .change.actions, after: .change.after, after_unknown: .change.after_unknown}]
+              | sort_by(.address)' | sha256sum
+          }
+          if [ "$(changes tfplan)" != "$(changes fresh.tfplan)" ]; then
+            echo "::error::Resources changed since the approved plan. Not applying. Fresh plan below."
+            terraform show -no-color fresh.tfplan
+            exit 1
           fi
-          exit "$code"
+          rm fresh.tfplan
+          echo "The fresh plan matches the approved plan."
 
       - name: terraform apply
         run: terraform apply -lock-timeout=5m tfplan
