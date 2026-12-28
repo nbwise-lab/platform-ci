@@ -138,14 +138,24 @@ jobs:
           set -e
           if [ "$code" -eq 1 ]; then echo "::error::The fresh plan failed (see above)."; exit 1; fi
 
-          # Planned actions only. The JSON holds secret values, so only its hash is compared.
+          # Only the attributes each plan changes: others, like a GitHub etag, can differ between
+          # a plan with refresh and one without. The JSON holds secret values, so only its hash
+          # is compared.
           changes() {
             terraform show -json "$1" | jq -S '[.resource_changes[]?
               | select(.change.actions != ["no-op"])
-              | {address, actions: .change.actions, after: .change.after, after_unknown: .change.after_unknown}]
+              | .change as $c
+              | {address, actions: $c.actions, changed: [
+                  ([($c.before, $c.after, $c.after_unknown) // {} | keys[]] | unique[]) as $k
+                  | select($c.before[$k] != $c.after[$k] or any($c.after_unknown[$k] | ..; . == true))
+                  | {name: $k, after: $c.after[$k], unknown: $c.after_unknown[$k]}]}]
               | sort_by(.address)' | sha256sum
           }
-          if [ "$(changes tfplan)" != "$(changes fresh.tfplan)" ]; then
+          # Stop if either extraction fails: two empty results would look like a match.
+          set -o pipefail
+          approved=$(changes tfplan)
+          fresh=$(changes fresh.tfplan)
+          if [ "$approved" != "$fresh" ]; then
             echo "::error::Resources changed since the approved plan. Not applying. Fresh plan below."
             terraform show -no-color fresh.tfplan
             exit 1
